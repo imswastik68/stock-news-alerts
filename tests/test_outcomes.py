@@ -37,10 +37,22 @@ def session():
     s.close()
 
 
-def _add(session, ticker, published_days_ago=6, utc_hour=_INTRADAY_UTC_HOUR):
-    published_at = (datetime.now(timezone.utc) - timedelta(days=published_days_ago)).replace(
+def _published_at(days_ago, utc_hour):
+    """`days_ago` calendar days back at `utc_hour`, but never younger than
+    `days_ago` full days. Pinning the hour alone made "1 day ago at 14:00 UTC"
+    only ~19h old when the suite ran before 14:00 UTC, so the 1d horizon
+    (min age 1 day) correctly skipped it and the test failed by time of day."""
+    now = datetime.now(timezone.utc)
+    published_at = (now - timedelta(days=days_ago)).replace(
         hour=utc_hour, minute=0, second=0, microsecond=0
     )
+    if published_at > now - timedelta(days=days_ago):
+        published_at -= timedelta(days=1)
+    return published_at
+
+
+def _add(session, ticker, published_days_ago=6, utc_hour=_INTRADAY_UTC_HOUR):
+    published_at = _published_at(published_days_ago, utc_hour)
     if utc_hour == _AFTER_CLOSE_UTC_HOUR:
         # An after-close filing is only "next_open" on a trading day — on a
         # weekend the next close is Monday's and already post-news. Step back to
@@ -275,9 +287,7 @@ def test_stored_basis_wins_over_a_freshly_derived_one_on_the_backfill_pass(sessi
 
 def _add_unalerted(session, ticker, event_type="credit_rating", direction="bearish",
                    published_days_ago=6):
-    published_at = (datetime.now(timezone.utc) - timedelta(days=published_days_ago)).replace(
-        hour=_INTRADAY_UTC_HOUR, minute=0, second=0, microsecond=0
-    )
+    published_at = _published_at(published_days_ago, _INTRADAY_UTC_HOUR)
     return save_article(
         session, ticker=ticker, headline=f"{ticker} headline", url=f"u-{ticker}",
         source="nse_announcements", published_at=published_at, category="Rating",

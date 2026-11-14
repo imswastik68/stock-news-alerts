@@ -93,7 +93,21 @@ Actions cron (`news_scan.yml`) plus a periodic self-test
 
 ## Log
 
-### 2026-09-17 (latest) — The withheld filings were never being measured
+### 2026-11-14 (latest) — Two outcome tests failed by time of day
+
+`tests/test_outcomes.py` built "N days ago" as now − N days with the hour
+pinned. Run before that hour, the filing was under N×24h old, so the 1d
+horizon (min age 1 day) correctly skipped it. Measured with freezegun over
+49 times (7 days × 7 UTC hours): `test_stored_basis_wins_...` failed 25/49 and
+`test_idx_backfill_pass_...` failed 14/49. The new `_published_at()` helper keeps
+the pinned hour but steps back a day when needed, so the filing is always at
+least N full days old. After the fix: 0/49 for the whole suite, with a fresh
+process per time. Test-only change; `src/` untouched.
+
+Harness note: `tests/test_exchange_rss.py` reads `_NOW_IST` when the module is
+imported, so a time sweep must use a fresh process for each time.
+
+### 2026-09-17 — The withheld filings were never being measured
 
 **The finding.** `track_outcomes()` selected only `alert_sent = True`. A filing
 we classify but decline to alert on — a blocked event type, or one under
