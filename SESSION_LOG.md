@@ -53,8 +53,9 @@ Actions cron (`news_scan.yml`) plus a periodic self-test
   withheld, so blocked buckets can be re-decided on evidence), `market_data.py`
   (quotes, prior/forward return helpers, and `entry_basis_for()` — whether an
   alert's measured entry price was one a trader could actually have been filled
-  at), `conviction.py` (the one out-of-sample-validated setup, and the
-  entry/exit plan shown in the alert).
+  at), `conviction.py` (the line telling the reader that no alert has a
+  measured edge, and the do-not-short line on bearish ones; the "A-setup"
+  label and its entry/exit plan were retired 2026-12-02).
 - **Pipeline** (`src/pipeline.py`): one cycle = gather articles → dedup →
   classify → score/gate → alert → repair frozen tickers → track outcomes →
   track shadow outcomes → prune cached BSE closes. Every article is wrapped in
@@ -93,7 +94,43 @@ Actions cron (`news_scan.yml`) plus a periodic self-test
 
 ## Log
 
-### 2026-11-14 (latest) — Two outcome tests failed by time of day
+### 2026-12-02 (latest) — Retired the "A-setup" label
+
+Every bullish `partnership_contract` alert with materiality ≥ 0.75 said
+"✅ A-setup — beats NIFTY 77% of the time out-of-sample (n=41)" and carried an
+entry/exit plan. That came from the 2026-09-17 sample. Re-measured 2026-11-11
+on the alerts delivered 2026-09-18 → 11-11 (prod DB from the evaluate-selftest
+artifact, tradable entries only; scratchpad script, not in the repo):
+
+| horizon | n | beat NIFTY | avg alpha | avg raw | t (by day) |
+|---|---|---|---|---|---|
+| 1d | 77 | 48% [37–59%] | −0.05% | −0.12% | −0.75 |
+| 3d | 74 | 45% [34–56%] | +0.04% | −0.00% | −0.70 |
+| 5d | 73 | 37% [27–48%] | −0.97% | −0.59% | −2.23 |
+
+A separate check (2026-11-12, 409 NSE REG30 order-win XMLs, 119 tradable)
+found order wins did 1.8% worse than a random stock over the next week
+(date-clustered t = −2.9), worse when the order was ≥ 10% of market cap. The
+label was advertising a losing trade.
+
+- `conviction.py`: removed `is_validated_setup`, `trade_plan` and the A-setup
+  constants. Order-win alerts now get the same "⚪ No measured edge" line as
+  every other bullish alert. Bearish "🚫 Do not short this alone" unchanged.
+- `telegram_bot._format_alert`: no trade-plan lines.
+- Tests: A-setup/plan tests removed; added
+  `test_order_wins_are_no_longer_labelled_a_setup` and
+  `test_format_alert_order_win_has_no_a_setup_or_trade_plan` — both fail on the
+  old code, pass on the new. Full suite 225 passed.
+
+Still open:
+- The bearish line still quotes 09-17 numbers (fell 41%, n=34; 33%
+  out-of-sample). Not re-measured; the advice (don't short) stands.
+- The 11-11 re-baseline also found bullish and bearish alerts lagged NIFTY by
+  the same amount (spread ≈ 0) — the direction call has no measured skill —
+  and 54% of filings since 09-18 were `classification_failed` (Groq 429, then
+  Gemini 429). Neither is fixed here.
+
+### 2026-11-14 — Two outcome tests failed by time of day
 
 `tests/test_outcomes.py` built "N days ago" as now − N days with the hour
 pinned. Run before that hour, the filing was under N×24h old, so the 1d

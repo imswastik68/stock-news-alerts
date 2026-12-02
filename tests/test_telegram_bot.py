@@ -117,3 +117,17 @@ def test_price_line_none_quote_returns_none():
 def test_price_line_normal_quote_unaffected():
     line = _format_price_line({"price": 1670.30, "pct_change": 3.6, "avg_volume": 1_700_000})
     assert line == "💹 ₹1,670.30 | ▲3.6% | vol 1.7M"
+
+
+# ── retired A-setup ──────────────────────────────────────────────────────────
+# Order-win alerts used to carry "A-setup — beats NIFTY 77%" plus an entry/exit
+# plan. Re-measured on 2026-09-18 -> 11-11 alerts: 48% at 1d (n=77). Retired
+# 2026-12-02; see src/scoring/conviction.py.
+
+def test_format_alert_order_win_has_no_a_setup_or_trade_plan():
+    a = _article("RELIANCE.NS")
+    a.event_type, a.materiality_score = "partnership_contract", 0.9
+    text = _format_alert(a)
+    assert "A-setup" not in text
+    assert "Entry:" not in text and "Exit:" not in text
+    assert "No measured edge" in text

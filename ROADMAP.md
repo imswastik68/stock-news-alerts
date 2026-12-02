@@ -48,7 +48,9 @@ failures are retried up to 3× instead of being written off, and the reason is
 stored in `classification_error` rather than only in a log that scrolls away.
 See `SESSION_LOG.md` for what was verified.
 
-**The re-baseline in P0.4 below is still outstanding and still matters most.**
+**The re-baseline in P0.4 below was done 2026-11-11: no direction skill, the
+A-setup did not hold (label retired 2026-12-02), and the funnel was leaking
+again (54% `classification_failed`).**
 
 ---
 
@@ -167,11 +169,13 @@ open→close result above.
 3. ~~**Fix throughput.**~~ **DONE** — Groq leads (1000 req/day), paced against
    its real 8000 tokens/min ceiling; dedupe before the per-cycle cap. Verified
    live at 10/10 classified per cycle.
-4. **Re-baseline everything.** ← **now the top priority.** Every hit-rate in
-   `SESSION_LOG.md` is measured on a 23% sample that was *selected by which LLM
-   calls happened to succeed* — not a random subsample. Treat current numbers as
-   provisional, including the A-setup that the alert currently advertises.
-   Needs roughly a fortnight of post-fix history before it says anything.
+4. ~~**Re-baseline everything.**~~ **DONE 2026-11-11** on the alerts delivered
+   2026-09-18 → 11-11 (tradable entries). Bullish and bearish alerts lagged
+   NIFTY by the same amount at 1d/3d/5d (spread ≈ 0): the direction call has no
+   measured skill. The A-setup fell to 48% beat-NIFTY at 1d (n=77) and 37% at
+   5d; its label was retired from the alert 2026-12-02 (see `SESSION_LOG.md`).
+   54% of filings since 09-18 were `classification_failed` (Groq 429, then
+   Gemini 429) — throughput needs another look.
 5. **Batch several filings per call.** Not needed yet, but it is the structural
    answer if ingestion ever widens: ~900 of the ~1700 tokens per call is the
    system prompt, so 8 filings per call is ~2.5× more filings per token. Do this
