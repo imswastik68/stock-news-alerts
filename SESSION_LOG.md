@@ -31,14 +31,15 @@ Actions cron (`news_scan.yml`) plus a periodic self-test
   scrips to NSE tickers (strict exact-match, no fuzzy matching — see its
   module docstring for why). `bse_bhavcopy.py` is the pricing fallback for
   BSE-only scrips with zero Yahoo Finance data.
-- **Classification**: `src/classification/classifier.py` — **Groq
-  (`openai/gpt-oss-120b`) primary**, Gemini then Ollama as fallbacks. Backend
-  order is the throughput ceiling of the whole system, not a detail: Gemini's
-  free tier is 20 requests/day against Groq's 1000, and while Gemini led, 77% of
-  filings were never classified. Groq is paced against its 8000 tokens/min
-  ceiling. A failed classification is retried up to 3 times
-  (`classify_attempts`) instead of being written off, and the reason is stored
-  in `classification_error`. Returns event_type, direction, confidence,
+- **Classification**: `src/classification/classifier.py` — six free cloud
+  models tried in order, then Ollama: Groq `gpt-oss-120b` → `gpt-oss-20b` →
+  `qwen3.8-27b`, Gemini `3.5-flash` → `3.5-flash-lite` → `3.1-flash-lite`. Each
+  has its own daily allowance and is paced on its own (Groq: 8000 tokens/min per
+  model). The number of models is the throughput ceiling of the whole system,
+  not a detail. An unusable answer is retried up to 3 times
+  (`classify_attempts`), with the reason in `classification_error`; if no model
+  could be reached or had quota, the filing is left unstored for the next cycle
+  and costs no attempt. Returns event_type, direction, confidence,
   materiality, impact_horizon.
 - **Scoring/gating** (`src/scoring/`): `confidence.py` (Bayesian shrinkage of
   the LLM's confidence toward measured hit-rates per event_type, K=15),
@@ -82,19 +83,54 @@ Actions cron (`news_scan.yml`) plus a periodic self-test
 - NSE archive endpoints (`nsearchives.nseindia.com`) are genuinely flaky.
   The stale-cache fallback in `symbol_master.py` and the retry pass in
   `ticker_repair.py` exist because of this, not hypothetically.
-- **Free-tier LLM quota is the throughput ceiling.** Groq allows 1000
-  requests/day and 8000 tokens/min; a filing costs ~1.7K tokens, so sustained
-  capacity is ~4 filings/min and ~700/day at the current cycle cadence. That
-  covers today's ~200 filings/day with headroom, but it is the number that
-  breaks first if ingestion widens. The structural fix is batching several
-  filings per call (~900 of the ~1700 tokens is the system prompt, so 8 per call
-  is ~2.5× more filings per token), not another key.
+- **Free-tier LLM quota is the throughput ceiling.** Demand measured
+  2026-12-30: ~1,480 filings per 24h need the LLM (272 high-impact); results
+  season will be higher. Confirmed supply: Groq 100 requests/day on each of
+  three models + Gemini 3.5 Flash 20/day = ~320. The two Flash-Lite allowances
+  are unknown (a third-party page says 500/day each) — the first 429 logs the real
+  number. High-impact filings go first within a scan. If supply is short, the
+  structural fix is batching several filings per call (~900 of ~1700 tokens is
+  the system prompt), which also saves requests/day.
+- **The bot is one GitHub Actions loop that restarts itself on weekdays.** GitHub's
+  terms forbid Actions use out of proportion to its benefit, so a near-permanent
+  loop is a grey area. An always-on host would remove that and the cron gaps.
 
 ---
 
 ## Log
 
-### 2026-12-02 (latest) — Retired the "A-setup" label
+### 2026-12-30 (latest) — Filings lost to the AI quota, and gaps between runs
+
+Measured on production logs (440 scans) and the live APIs:
+- Groq cut its free tier from 1000 to **100 requests/day per model**, so the bot
+  could read ~120 of ~1,480 filings a day. 99% of scans ran out.
+- **Bug:** every scan without quota still counted as one of a filing's 3 attempts.
+  472 attempts were wasted against 136 filings read; up to ~157 mostly high-impact
+  filings were dropped unread in about a day.
+- Cron starts were ~7.1h apart (median) for a 5h loop: off for 41% of weekday market
+  hours and 51% of 15:30–23:00 IST since 11-27.
+
+Changed:
+- `classifier.py`: four more free models, each with its own quota, pacing and
+  rate-limit state. `no_model_available()` tells the pipeline that nobody read the
+  filing. A 429 now records which limit was hit (never the raw message: it
+  carries the Groq organization id, and Actions logs are public).
+- `pipeline._process_article`: such a filing is left for the next cycle.
+- `news_scan.yml`: a finished loop starts the next one (Sun 18:00 → Fri midnight
+  IST); a new trigger waits for the running loop instead of cancelling it.
+
+Verified: 243 tests pass; the new pipeline test fails on the old code. A local
+dry run with `gpt-oss-120b` out of quota read 5 filings on `gpt-oss-20b`. Every
+new model classified the same live order-win filing the same way.
+
+Still open:
+- The self-restart has not run on GitHub yet.
+- Flash-Lite's real daily allowance (look for `gemini-lite` 429 lines in the logs).
+- `gemini-3.5-flash-lite` rates routine news as more material (0.65 for a showroom
+  opening), so it may add weak alerts; check with `evaluate.py`.
+- Filings already dropped by the bug stay dropped.
+
+### 2026-12-02 — Retired the "A-setup" label
 
 Every bullish `partnership_contract` alert with materiality ≥ 0.75 said
 "✅ A-setup — beats NIFTY 77% of the time out-of-sample (n=41)" and carried an

@@ -2,15 +2,16 @@
 LLM classification: event type, predicted direction, reasoning, and any
 quantifiable detail (e.g. EPS beat %) for a single news article.
 
-Three free `openai`-SDK-compatible backends, tried in order (see
-_caller_chain): Groq (1000 requests/day, capped at 8000 tokens/min — the default
-primary, because volume is what this pipeline is short of), Gemini
-(frontier-class but only 20 requests/day on the free tier), and local Ollama
-(fully offline fallback). INFERENCE_BACKEND in .env can reorder which leads.
+Free `openai`-SDK-compatible models, tried in order (see _caller_chain): three on
+Groq, three on Gemini, then local Ollama (fully offline fallback). Each cloud
+model has its OWN free daily allowance, so every extra model is extra filings
+read. INFERENCE_BACKEND in .env can reorder which provider leads.
 
 Backend selection here is the throughput ceiling of the whole system, not an
 implementation detail: while Gemini led and the Groq fallback was pointed at a
 decommissioned model, 5223 of 6820 ingested filings (77%) were never classified.
+It happened again in Dec 2026, when Groq cut its free tier from 1000 to 100
+requests/day per model and the bot could read ~120 of ~1500 filings a day.
 
 Free models vary in how reliably they follow strict JSON, so responses are
 validated with pydantic and, on a parse failure, retried once with a stricter
@@ -43,6 +44,15 @@ _GROQ_BASE = "https://api.groq.com/openai/v1"
 # is the replacement: 131K context, free tier, and it parses our strict-JSON
 # prompt on the first attempt (tested on results/demise/downgrade filings).
 _GROQ_MODEL = "openai/gpt-oss-120b"
+# Groq's free allowance is 100 requests/day PER MODEL (read live from its 429 and
+# x-ratelimit headers on 2026-12-30; it was 1000 in September). Names are what the
+# logs and classification_error show. On 10 real filings both extra models gave
+# valid JSON every time and agreed with the others on direction almost everywhere.
+_GROQ_MODELS = (
+    ("groq", _GROQ_MODEL),
+    ("groq-20b", "openai/gpt-oss-20b"),
+    ("groq-qwen", "qwen/qwen3.8-27b"),
+)
 
 # Gemini free tier via its OpenAI-compatible endpoint: frontier-class accuracy at
 # zero cost, but the free-tier quota is TWENTY REQUESTS PER DAY for this model —
@@ -54,18 +64,25 @@ _GROQ_MODEL = "openai/gpt-oss-120b"
 # the pipeline could read 20 filings a day against 150-230 arriving, the quota
 # reset at midnight Pacific (= the unexplained 07:00 UTC recovery in the failure
 # histogram), and the Groq fallback was 404ing so nothing caught the overflow.
-# Gemini is therefore now the SECOND backend — a small daily allowance of
-# best-quality reads — and Groq, at 1000 requests/day, carries the volume.
+# Gemini therefore comes after Groq.
 _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 _GEMINI_MODEL = "gemini-3.5-flash"
+# The Flash-Lite models have separate free allowances. Their size is
+# not confirmed from Google's docs; a 429 now logs it (_quota_reason). On 19 real filings 3.5-flash-lite
+# answered 18 and scored routine news as more material than the others did;
+# 3.1-flash-lite answered 14 (busy errors), so it goes last.
+_GEMINI_MODELS = (
+    ("gemini", _GEMINI_MODEL),
+    ("gemini-lite", "gemini-3.5-flash-lite"),
+    ("gemini-lite-3.1", "gemini-3.1-flash-lite"),
+)
 # response_format isn't documented for Gemini's OpenAI-compat layer, so (like
 # Ollama) it relies on the strict prompt + the existing parse-retry-once logic
 # rather than a JSON-mode kwarg that might be silently ignored or rejected.
 
-# Output is a small JSON object (~80 tokens); 200 is plenty of headroom. Kept low
-# because Groq's free tier caps tokens-per-minute (input+output), and a smaller
-# per-call token cost = more articles classified before hitting that ceiling.
-_MAX_TOKENS = 200
+# Output is a small JSON object (~80-150 tokens measured); 400 leaves headroom so a
+# long headline is not cut off mid-JSON. Used for Gemini and Ollama only.
+_MAX_TOKENS = 400
 # gpt-oss is a reasoning model and its thinking tokens count against max_tokens
 # even at reasoning_effort="low". Verified live: at 200 the budget is consumed
 # before the JSON starts and Groq rejects the call outright with
@@ -73,7 +90,7 @@ _MAX_TOKENS = 200
 _GROQ_MAX_TOKENS = 900
 
 # Groq free-tier limits, read live from its own response headers 2026-09-17:
-# 1000 requests/day but only 8000 TOKENS/minute. Tokens are what binds — one
+# 8000 TOKENS/minute per model. Within a minute tokens are what binds — one
 # filing costs ~1.2K tokens, or ~2.4K once a 3500-char PDF body is attached — so
 # a flat "20 calls/min" throttle (what used to be here) was ~3x over the real
 # ceiling and earned a genuine 429. Track observed usage in a rolling minute
@@ -93,15 +110,15 @@ _GROQ_MAX_WAIT_SECONDS = 45.0
 # burst and then stalling for the rest of the minute, which is what the rolling
 # window does on its own and it starves the back half of every cycle.
 _GROQ_MIN_INTERVAL_SECONDS = 15.0
-_last_groq_call_at = 0.0
-_groq_token_window: list[tuple[float, int]] = []
+# Both limits are per model, so each model is paced on its own.
+_last_call_at: dict[str, float] = {}
+_groq_token_windows: dict[str, list[tuple[float, int]]] = {}
 
 # Gemini free-tier RPM (~10/min). This is NOT the limit that matters — the
 # daily allowance of 20 requests is (see _GEMINI_MODEL above), and spacing does
 # nothing for a per-day cap. Kept only so Gemini's small daily allowance isn't
 # spent as one burst.
 _GEMINI_MIN_INTERVAL_SECONDS = 6.5
-_last_gemini_call_at = 0.0
 
 # Logged at most once per pipeline cycle — reset via reset_cycle_state().
 _logged_unreachable_this_cycle = False
@@ -113,6 +130,11 @@ _rate_limited_backends: set[str] = set()
 _dead_backends: set[str] = set()
 _logged_error_this_cycle: set[str] = set()
 _DEAD_STATUS_CODES = frozenset({400, 401, 403, 404})
+# Statuses where the model turned down THIS filing. Everything else (quota, busy,
+# timeout, bad key) says nothing about the filing.
+_FILING_REJECTED_STATUS_CODES = frozenset({400, 413, 422})
+_filing_was_judged = False
+_no_model_available = False
 
 # Why the current article's classification failed, per backend. Reset at the
 # start of every classify() call and read back by the pipeline so the reason
@@ -180,17 +202,24 @@ def is_rate_limited() -> bool:
     The pipeline uses this to stop early. It matters that dead backends count:
     while Groq was 404ing this never fired, so every article of a quota-exhausted
     cycle was still attempted and permanently stored as classification_failed."""
-    settings = get_settings()
     cloud_backends = [
         name
-        for name, key in (("gemini", settings.gemini_api_key), ("groq", settings.groq_api_key))
-        if key
+        for name, _, _, key in _caller_chain(get_settings())
+        if name != "ollama" and key
     ]
     if not cloud_backends:
         return False
     return all(
         name in _rate_limited_backends or name in _dead_backends for name in cloud_backends
     )
+
+
+def no_model_available() -> bool:
+    """True when the last classify() failed without any model judging the filing
+    (quota used up, busy, unreachable). The pipeline then leaves the filing for
+    the next cycle. Counting these as attempts dropped ~157 filings in one day
+    of Dec 2026: three scans without quota and a filing was given up for good."""
+    return _no_model_available
 
 
 def classification_failure_reason() -> str:
@@ -226,29 +255,49 @@ def _note_backend_error(name: str, reason: str, dead: bool) -> None:
         _logged_error_this_cycle.add(name)
 
 
-def _groq_tokens_used() -> int:
-    """Tokens Groq has billed us in the last minute, pruning what has aged out."""
-    global _groq_token_window
+def _quota_reason(exc: Exception) -> str:
+    """Which free limit a 429 hit, e.g. "429 rate limited (limit 100 requests/day)".
+    Only these fields are kept: the full message carries the account's
+    organization id, and the Actions logs are public."""
+    text = str(exc)
+    limit = re.search(r"limit:?\s+(\d+)", text, re.IGNORECASE)
+    window = re.search(
+        r"(requests|tokens)\s?(?:per\s?model\s?)?per\s?(day|minute)", text, re.IGNORECASE
+    )
+    parts = [limit.group(1)] if limit else []
+    if window:
+        parts.append(f"{window.group(1)}/{window.group(2)}".lower())
+    return f"429 rate limited (limit {' '.join(parts)})" if parts else "429 rate limited"
+
+
+def _wait_for_spacing(name: str, min_interval: float) -> None:
+    """Sleep until `min_interval` seconds after this model's previous call."""
+    last = _last_call_at.get(name)
+    if last is not None:
+        wait = min_interval - (time.monotonic() - last)
+        if wait > 0:
+            time.sleep(wait)
+    _last_call_at[name] = time.monotonic()
+
+
+def _groq_tokens_used(name: str) -> int:
+    """Tokens Groq has billed this model in the last minute, pruning what has aged out."""
     cutoff = time.monotonic() - _RATE_LIMIT_WINDOW_SECONDS
-    _groq_token_window = [(t, n) for t, n in _groq_token_window if t > cutoff]
-    return sum(n for _, n in _groq_token_window)
+    window = [(t, n) for t, n in _groq_token_windows.get(name, []) if t > cutoff]
+    _groq_token_windows[name] = window
+    return sum(n for _, n in window)
 
 
-def _throttle_groq() -> bool:
+def _throttle_groq(name: str) -> bool:
     """Wait until this call fits inside Groq's tokens-per-minute budget.
 
     Sleeping is the point: at ~1.6K tokens a filing, 7000 tokens/min is about
     4 filings a minute, and pacing to that is what keeps a cycle's worth of
     classifications from earning a real 429. False means even waiting would not
-    free enough budget soon — the filing is then left unstored and re-offered
-    next cycle rather than burning an attempt."""
-    global _last_groq_call_at
-    spacing = _GROQ_MIN_INTERVAL_SECONDS - (time.monotonic() - _last_groq_call_at)
-    if spacing > 0:
-        time.sleep(spacing)
-    _last_groq_call_at = time.monotonic()
+    free enough budget soon — the filing then goes to the next model."""
+    _wait_for_spacing(name, _GROQ_MIN_INTERVAL_SECONDS)
 
-    used = _groq_tokens_used()
+    used = _groq_tokens_used(name)
     need = used + _GROQ_ASSUMED_TOKENS - _GROQ_TPM_BUDGET
     if need > 0:
         now = time.monotonic()
@@ -257,7 +306,7 @@ def _throttle_groq() -> bool:
         # just the single oldest, which may not free enough on its own.
         freed = 0
         wait = None
-        for timestamp, tokens in sorted(_groq_token_window):
+        for timestamp, tokens in sorted(_groq_token_windows[name]):
             freed += tokens
             if freed >= need:
                 wait = timestamp + _RATE_LIMIT_WINDOW_SECONDS - now
@@ -265,38 +314,22 @@ def _throttle_groq() -> bool:
         if wait is None or wait > _GROQ_MAX_WAIT_SECONDS:
             # Our own pacing, not Groq's 429 — worth telling apart in the stored
             # classification_error, because the fixes differ.
-            _mark_rate_limited(
-                "groq", f"local throttle: {used} tokens used in the last minute"
-            )
+            _mark_rate_limited(name, f"local throttle: {used} tokens used in the last minute")
             return False
         if wait > 0:
             time.sleep(wait)
-        _groq_tokens_used()
-    _groq_token_window.append((time.monotonic(), _GROQ_ASSUMED_TOKENS))
+        _groq_tokens_used(name)
+    _groq_token_windows[name].append((time.monotonic(), _GROQ_ASSUMED_TOKENS))
     return True
 
 
-def _record_groq_usage(tokens: int | None) -> None:
+def _record_groq_usage(name: str, tokens: int | None) -> None:
     """Replace this call's assumed cost with what Groq actually billed."""
-    if not tokens or not _groq_token_window:
+    window = _groq_token_windows.get(name)
+    if not tokens or not window:
         return
-    timestamp, _ = _groq_token_window[-1]
-    _groq_token_window[-1] = (timestamp, int(tokens))
-
-
-def _throttle_gemini() -> None:
-    """Sleep just enough to keep calls spaced under the free-tier RPM.
-
-    Note this paces requests per MINUTE, which is not what actually binds:
-    the free-tier allowance is 20 requests per DAY, and no amount of spacing
-    helps with that. It is kept only so the handful of daily Gemini calls
-    don't arrive as a burst."""
-    global _last_gemini_call_at
-    now = time.monotonic()
-    wait = _GEMINI_MIN_INTERVAL_SECONDS - (now - _last_gemini_call_at)
-    if wait > 0:
-        time.sleep(wait)
-    _last_gemini_call_at = time.monotonic()
+    timestamp, _ = window[-1]
+    window[-1] = (timestamp, int(tokens))
 
 
 def _build_user_message(article: RawArticle) -> str:
@@ -335,17 +368,19 @@ def _try_parse(raw: str) -> ClassificationResult | None:
 
 
 def _call_backend(name: str, base_url: str, model: str, api_key: str, messages: list[dict]) -> str | None:
+    global _filing_was_judged
+    is_groq, is_gemini = name.startswith("groq"), name.startswith("gemini")
     try:
         from openai import OpenAI
     except ImportError:
         return None
 
     try:
-        if name == "groq":
-            if not _throttle_groq():
+        if is_groq:
+            if not _throttle_groq(name):
                 return None
-        elif name == "gemini":
-            _throttle_gemini()
+        elif is_gemini:
+            _wait_for_spacing(name, _GEMINI_MIN_INTERVAL_SECONDS)
         # max_retries=0: the SDK's own exponential-backoff retries would stack
         # with our retry-once-on-parse-failure logic and the rate throttles
         # above, turning a single invalid key or down backend into a
@@ -354,16 +389,16 @@ def _call_backend(name: str, base_url: str, model: str, api_key: str, messages: 
         client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=45.0)
         kwargs = {}
         max_tokens = _MAX_TOKENS
-        if name == "groq":
+        if is_groq:
             kwargs["response_format"] = {"type": "json_object"}
             # gpt-oss thinks before answering; "low" keeps that short enough to
             # fit the JSON inside _GROQ_MAX_TOKENS. Classification needs no
-            # chain-of-thought, but unlike Gemini this backend has no "none".
-            kwargs["reasoning_effort"] = "low"
+            # chain-of-thought, but unlike Gemini and Qwen gpt-oss has no "none".
+            kwargs["reasoning_effort"] = "none" if model.startswith("qwen/") else "low"
             max_tokens = _GROQ_MAX_TOKENS
-        elif name == "gemini":
-            # gemini-3.5-flash is a thinking model and its reasoning tokens count
-            # against max_tokens — without this the 200-token budget is consumed
+        elif is_gemini:
+            # Gemini 3.x models think, and their reasoning tokens count against
+            # max_tokens — without this a 200-token budget was consumed
             # by thoughts and the JSON comes back truncated (verified live: bare
             # "{"). Classification needs no chain-of-thought; disable it.
             kwargs["reasoning_effort"] = "none"
@@ -374,14 +409,16 @@ def _call_backend(name: str, base_url: str, model: str, api_key: str, messages: 
             messages=messages,
             **kwargs,
         )
-        if name == "groq":
-            _record_groq_usage(getattr(getattr(resp, "usage", None), "total_tokens", None))
+        if is_groq:
+            _record_groq_usage(name, getattr(getattr(resp, "usage", None), "total_tokens", None))
         return resp.choices[0].message.content
     except Exception as exc:
         status_code = getattr(exc, "status_code", None)
         if status_code == 429:
-            _mark_rate_limited(name)
+            _mark_rate_limited(name, _quota_reason(exc))
             return None
+        if status_code in _FILING_REJECTED_STATUS_CODES:
+            _filing_was_judged = True
         reason = f"{type(exc).__name__}"
         if status_code:
             reason += f" {status_code}"
@@ -393,23 +430,25 @@ def _call_backend(name: str, base_url: str, model: str, api_key: str, messages: 
 def _caller_chain(settings) -> list[tuple[str, str, str, str]]:
     """Ordered (name, base_url, model, api_key) backends to try.
 
-    Groq leads by default. It is not the better model — Gemini is — but Gemini's
-    free tier allows 20 requests/day against Groq's 1000, and a filing nobody
-    reads is worth less than a filing read by the second-best model. Set
-    INFERENCE_BACKEND=gemini to put quality first on a paid key, or =ollama for
+    Groq leads by default, Gemini follows: each model's free allowance is small
+    and separate, so a filing goes to the first model that still has quota. Set
+    INFERENCE_BACKEND=gemini to put Gemini first on a paid key, or =ollama for
     a fully offline setup."""
-    gemini = ("gemini", _GEMINI_BASE, _GEMINI_MODEL, settings.gemini_api_key)
-    groq = ("groq", _GROQ_BASE, _GROQ_MODEL, settings.groq_api_key)
-    ollama = ("ollama", settings.ollama_url, settings.ollama_model, "ollama")
+    groq = [(name, _GROQ_BASE, model, settings.groq_api_key) for name, model in _GROQ_MODELS]
+    gemini = [
+        (name, _GEMINI_BASE, model, settings.gemini_api_key) for name, model in _GEMINI_MODELS
+    ]
+    ollama = [("ollama", settings.ollama_url, settings.ollama_model, "ollama")]
 
     if settings.inference_backend == "ollama":
-        return [ollama, groq, gemini]
+        return ollama + groq + gemini
     if settings.inference_backend == "gemini":
-        return [gemini, groq, ollama]
-    return [groq, gemini, ollama]
+        return gemini + groq + ollama
+    return groq + gemini + ollama
 
 
 def _call_llm(system_prompt: str, user_msg: str) -> str | None:
+    global _filing_was_judged
     settings = get_settings()
     messages = [
         {"role": "system", "content": system_prompt},
@@ -419,10 +458,11 @@ def _call_llm(system_prompt: str, user_msg: str) -> str | None:
     for name, base_url, model, api_key in _caller_chain(settings):
         if name in _rate_limited_backends or name in _dead_backends:
             continue
-        if name in ("gemini", "groq") and not api_key:
+        if not api_key:
             continue
         raw = _call_backend(name, base_url, model, api_key, messages)
         if raw is not None:
+            _filing_was_judged = True
             return raw
 
     global _logged_unreachable_this_cycle
@@ -438,12 +478,15 @@ def _call_llm(system_prompt: str, user_msg: str) -> str | None:
 def classify(article: RawArticle) -> ClassificationResult | None:
     """Classify one article. Returns None if the backend is unreachable or the
     model's output fails validation twice (caller should store the article as
-    classification_failed rather than crash)."""
+    classification_failed rather than crash, unless no_model_available())."""
+    global _filing_was_judged, _no_model_available
     user_msg = _build_user_message(article)
     _last_errors.clear()
+    _filing_was_judged = _no_model_available = False
 
     raw = _call_llm(_SYSTEM_PROMPT, user_msg)
     if raw is None:
+        _no_model_available = not _filing_was_judged
         return None
 
     result = _try_parse(raw)

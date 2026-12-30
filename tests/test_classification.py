@@ -24,7 +24,8 @@ VALID_JSON = (
 def no_groq_spacing(monkeypatch):
     """Drop the inter-call pacing so throttle tests don't really sleep."""
     monkeypatch.setattr(classifier, "_GROQ_MIN_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr(classifier, "_last_groq_call_at", 0.0)
+    monkeypatch.setattr(classifier, "_last_call_at", {})
+    monkeypatch.setattr(classifier, "_groq_token_windows", {})
 
 
 def _fake_settings():
@@ -172,28 +173,31 @@ def _settings(inference_backend="gemini", gemini_key="g-key", groq_key="q-key"):
     )
 
 
-def test_caller_chain_defaults_to_groq_for_throughput():
-    """Gemini classifies better but allows 20 requests/day on the free tier;
-    Groq allows 1000. Both numbers read live from the providers on 2026-09-17.
-    With Gemini leading, the pipeline could read 20 of the ~200 filings that
-    arrive each day."""
+GROQ = ["groq", "groq-20b", "groq-qwen"]
+GEMINI = ["gemini", "gemini-lite", "gemini-lite-3.1"]
+
+
+def test_caller_chain_defaults_to_groq_then_gemini():
+    """Every model has its own small free allowance (Groq 100 requests/day per
+    model, read live 2026-12-30), so all of them have to be in the chain: ~1500
+    filings a day need reading."""
     names = [c[0] for c in classifier._caller_chain(_settings(inference_backend=""))]
-    assert names == ["groq", "gemini", "ollama"]
+    assert names == GROQ + GEMINI + ["ollama"]
 
 
 def test_caller_chain_gemini_backend_forces_gemini_first():
     names = [c[0] for c in classifier._caller_chain(_settings(inference_backend="gemini"))]
-    assert names == ["gemini", "groq", "ollama"]
+    assert names == GEMINI + GROQ + ["ollama"]
 
 
 def test_caller_chain_groq_backend_forces_groq_first():
     names = [c[0] for c in classifier._caller_chain(_settings(inference_backend="groq"))]
-    assert names == ["groq", "gemini", "ollama"]
+    assert names == GROQ + GEMINI + ["ollama"]
 
 
 def test_caller_chain_ollama_backend_forces_ollama_first():
     names = [c[0] for c in classifier._caller_chain(_settings(inference_backend="ollama"))]
-    assert names == ["ollama", "groq", "gemini"]
+    assert names == ["ollama"] + GROQ + GEMINI
 
 
 # ── Groq's ceiling is tokens per minute, not calls per minute ────────────────
@@ -201,29 +205,27 @@ def test_caller_chain_ollama_backend_forces_ollama_first():
 
 def test_groq_throttle_paces_on_observed_token_usage(no_groq_spacing):
     classifier.reset_cycle_state()
-    classifier._groq_token_window.clear()
-    assert classifier._throttle_groq() is True
+    assert classifier._throttle_groq("groq") is True
     # A short filing costs far less than the assumed budget; recording the real
     # figure must free that headroom back up for the next call.
-    classifier._record_groq_usage(900)
-    assert classifier._groq_tokens_used() == 900
-    classifier._groq_token_window.clear()
+    classifier._record_groq_usage("groq", 900)
+    assert classifier._groq_tokens_used("groq") == 900
 
 
 def test_groq_throttle_gives_up_rather_than_blocking_a_whole_cycle(no_groq_spacing):
     import time as _time
 
     classifier.reset_cycle_state()
-    classifier._groq_token_window.clear()
     # A full minute's budget spent one second ago: waiting it out would stall
-    # the cycle, so the filing goes back to the retry queue instead.
-    classifier._groq_token_window.append(
+    # the cycle, so the filing goes to the next model instead.
+    classifier._groq_token_windows["groq"] = [
         (_time.monotonic() - 1.0, classifier._GROQ_TPM_BUDGET)
-    )
-    assert classifier._throttle_groq() is False
+    ]
+    assert classifier._throttle_groq("groq") is False
     assert "groq" in classifier._rate_limited_backends
     assert "local throttle" in classifier._last_errors["groq"]
-    classifier._groq_token_window.clear()
+    # Groq counts tokens per model, so the next model is still free to use.
+    assert classifier._throttle_groq("groq-20b") is True
     classifier.reset_cycle_state()
 
 
@@ -236,9 +238,10 @@ def test_is_rate_limited_false_with_no_cloud_backends_configured():
 def test_is_rate_limited_only_true_when_all_configured_cloud_backends_limited():
     classifier.reset_cycle_state()
     with patch.object(classifier, "get_settings", lambda: _settings()):
-        classifier._mark_rate_limited("gemini")
-        assert classifier.is_rate_limited() is False  # groq still untried
-        classifier._mark_rate_limited("groq")
+        for name in GEMINI + GROQ[:2]:
+            classifier._mark_rate_limited(name)
+        assert classifier.is_rate_limited() is False  # one groq model still untried
+        classifier._mark_rate_limited(GROQ[2])
         assert classifier.is_rate_limited() is True
     classifier.reset_cycle_state()
 
@@ -246,8 +249,8 @@ def test_is_rate_limited_only_true_when_all_configured_cloud_backends_limited():
 def test_reset_cycle_state_clears_rate_limit_tracking():
     classifier.reset_cycle_state()
     with patch.object(classifier, "get_settings", lambda: _settings()):
-        classifier._mark_rate_limited("gemini")
-        classifier._mark_rate_limited("groq")
+        for name in GEMINI + GROQ:
+            classifier._mark_rate_limited(name)
         assert classifier.is_rate_limited() is True
         classifier.reset_cycle_state()
         assert classifier.is_rate_limited() is False
@@ -313,7 +316,8 @@ def test_dead_backends_count_toward_stopping_the_cycle():
     working backend and stored each one as a permanent classification_failed."""
     classifier.reset_cycle_state()
     with patch.object(classifier, "get_settings", lambda: _settings()):
-        classifier._mark_rate_limited("gemini")
+        for name in GEMINI + GROQ[1:]:
+            classifier._mark_rate_limited(name)
         assert classifier.is_rate_limited() is False
         classifier._note_backend_error("groq", "NotFoundError 404: model_not_found", dead=True)
         assert classifier.is_rate_limited() is True
@@ -386,3 +390,95 @@ def test_prompt_names_demise_as_bearish_and_orderly_succession_as_not():
 
 def test_prompt_tells_the_model_not_to_reach_for_neutral():
     assert "Do NOT reach for neutral on a genuine catalyst" in classifier._SYSTEM_PROMPT
+
+
+# ── quota running out is not the filing's fault ──────────────────────────────
+# Dec 2026: Groq cut its free tier to 100 requests/day per model. Each scan
+# without quota still counted as one of a filing's three attempts, so ~157
+# filings a day were given up on without any model having read them.
+
+
+def _http_error(status, message="boom"):
+    exc = RuntimeError(message)
+    exc.status_code = status
+    return exc
+
+
+@pytest.mark.parametrize(
+    "error, nobody_read_it",
+    [
+        (_http_error(429), True),
+        (_http_error(503), True),
+        (_http_error(401), True),
+        (TimeoutError("read timeout"), True),
+        (_http_error(400), False),  # the request itself was turned down
+    ],
+)
+def test_only_a_rejected_filing_counts_as_read(no_groq_spacing, monkeypatch, error, nobody_read_it):
+    monkeypatch.setattr(classifier, "_GEMINI_MIN_INTERVAL_SECONDS", 0.0)
+    classifier.reset_cycle_state()
+    with patch.object(classifier, "get_settings", _settings), patch("openai.OpenAI", side_effect=error):
+        assert classifier.classify(_article()) is None
+    assert classifier.no_model_available() is nobody_read_it
+    classifier.reset_cycle_state()
+
+
+def test_unusable_answers_count_as_read():
+    with patch.object(classifier, "get_settings", _settings), \
+         patch.object(classifier, "_call_backend", side_effect=["junk", "junk"]):
+        assert classifier.classify(_article()) is None
+    assert classifier.no_model_available() is False
+
+
+def test_a_used_up_model_hands_the_filing_to_the_next_one():
+    def backend(name, *_):
+        if name == "groq":
+            classifier._mark_rate_limited(name)
+            return None
+        return VALID_JSON
+
+    with patch.object(classifier, "get_settings", lambda: _settings("groq")), \
+         patch.object(classifier, "_call_backend", side_effect=backend) as mock_call:
+        assert classifier.classify(_article()) is not None
+        assert classifier.classify(_article()) is not None
+    # The used-up model is asked once, not once per filing.
+    assert [c.args[0] for c in mock_call.call_args_list] == ["groq", "groq-20b", "groq-20b"]
+    classifier.reset_cycle_state()
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        (
+            "Rate limit reached for model `openai/gpt-oss-120b` in organization `org_secret` "
+            "on requests per day (RPD): Limit 100, Used 100, Requested 1.",
+            "429 rate limited (limit 100 requests/day)",
+        ),
+        (
+            "Rate limit reached in organization `org_secret` on tokens per minute (TPM): Limit 8000",
+            "429 rate limited (limit 8000 tokens/minute)",
+        ),
+        (
+            "Quota exceeded for metric: generate_content_free_tier_requests, limit: 20, model: "
+            "gemini-3.5-flash 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'",
+            "429 rate limited (limit 20 requests/day)",
+        ),
+        ("slow down", "429 rate limited"),
+    ],
+)
+def test_quota_reason_names_the_limit_without_the_account_id(message, expected):
+    assert classifier._quota_reason(_http_error(429, message)) == expected
+
+
+@pytest.mark.parametrize(
+    "name, model, effort",
+    [(n, m, "none" if "qwen" in m else "low") for n, m in classifier._GROQ_MODELS]
+    + [(n, m, "none") for n, m in classifier._GEMINI_MODELS],
+)
+def test_each_model_gets_a_thinking_setting_it_accepts(no_groq_spacing, monkeypatch, name, model, effort):
+    monkeypatch.setattr(classifier, "_GEMINI_MIN_INTERVAL_SECONDS", 0.0)
+    classifier.reset_cycle_state()
+    with patch("openai.OpenAI") as client:
+        classifier._call_backend(name, "u", model, "k", [])
+    sent = client.return_value.chat.completions.create.call_args.kwargs
+    assert sent["model"] == model and sent["reasoning_effort"] == effort

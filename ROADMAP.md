@@ -48,6 +48,10 @@ failures are retried up to 3× instead of being written off, and the reason is
 stored in `classification_error` rather than only in a log that scrolls away.
 See `SESSION_LOG.md` for what was verified.
 
+> **Update 2026-12-30.** Groq's free tier is now 100 requests/day per model, not
+> 1000, and scans without quota were using up filings' three attempts. Fixed by
+> adding four more free models and not counting those scans (`SESSION_LOG.md`).
+
 **The re-baseline in P0.4 below was done 2026-11-11: no direction skill, the
 A-setup did not hold (label retired 2026-12-02), and the funnel was leaking
 again (54% `classification_failed`).**
@@ -175,9 +179,9 @@ open→close result above.
    measured skill. The A-setup fell to 48% beat-NIFTY at 1d (n=77) and 37% at
    5d; its label was retired from the alert 2026-12-02 (see `SESSION_LOG.md`).
    54% of filings since 09-18 were `classification_failed` (Groq 429, then
-   Gemini 429) — throughput needs another look.
-5. **Batch several filings per call.** Not needed yet, but it is the structural
-   answer if ingestion ever widens: ~900 of the ~1700 tokens per call is the
+   Gemini 429) — throughput fixed again 2026-12-30.
+5. **Batch several filings per call.** Next step if the 2026-12-30 models still
+   leave filings unread (demand ~1,480/day): ~900 of the ~1700 tokens per call is the
    system prompt, so 8 filings per call is ~2.5× more filings per token. Do this
    before adding a second key.
 

@@ -213,3 +213,16 @@ def test_failure_records_which_backend_failed_and_why(session, monkeypatch):
     session.refresh(row)
     assert row.classify_attempts == 2
     assert session.execute(select(func.count(Article.id))).scalar_one() == 1
+
+
+def test_running_out_of_quota_does_not_use_up_a_filings_attempts(session, monkeypatch):
+    """Three scans without quota used to drop a filing for good, unread."""
+    raw = _raw(1)
+    monkeypatch.setattr(pipeline, "classify", lambda _: None)
+    monkeypatch.setattr(pipeline, "no_model_available", lambda: True)
+
+    for _ in range(4):
+        outcome = pipeline._process_article(session, None, None, raw)
+        assert not any(outcome.values())
+
+    assert find_article(session, raw.url, headline_hash(raw.headline)) is None

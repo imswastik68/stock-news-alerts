@@ -4,8 +4,14 @@ name: news-scan
 # deprioritized to once every few hours). So instead of one scan per trigger,
 # each triggered run stays alive and scans every 2 min for up to ~5 hours. Even
 # if GitHub only fires the trigger sporadically, one long-running loop bridges
-# the gap. cancel-in-progress means the newest trigger always wins (a fresh loop)
-# and runs never pile up.
+# the gap.
+#
+# Sporadic turned out to mean ~7 hours apart (Dec 2026), so a 5h loop left the bot
+# off for ~40% of market hours. On weekdays each finished loop therefore starts
+# the next one itself (last step); cron is the way back in after a weekend or a
+# failed run. A new trigger waits for the running loop instead of killing it, and
+# only one can wait, so runs never pile up. To ship a change at once, cancel the
+# running loop and start the workflow by hand; to stop the bot, disable it.
 on:
   schedule:
     - cron: "0 * * * *"   # nominal hourly; GitHub honors it sporadically — the loop covers the gaps
@@ -13,7 +19,11 @@ on:
 
 concurrency:
   group: news-scan
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # last step starts the next run
 
 jobs:
   scan:
@@ -81,3 +91,18 @@ jobs:
             .symbol_master_isin.json
             .bse_scrip_isin.json
           key: news-db-${{ github.run_id }}
+
+      # Must stay last: the next run restores the DB saved just above. Only after a
+      # full loop (a failed or cancelled run does not restart itself), Sunday 18:00
+      # to Friday midnight IST.
+      - name: Start the next loop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          day=$(TZ=Asia/Kolkata date +%u)    # 1 = Monday
+          hour=$(TZ=Asia/Kolkata date +%-H)
+          if [ "$day" -le 5 ] || { [ "$day" -eq 7 ] && [ "$hour" -ge 18 ]; }; then
+            gh workflow run news_scan.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          else
+            echo "weekend: leaving it to cron"
+          fi

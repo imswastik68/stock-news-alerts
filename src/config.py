@@ -96,8 +96,7 @@ def get_settings() -> Settings:
 
     _settings = Settings(
         # Groq, not Gemini: see _caller_chain in src/classification/classifier.py.
-        # Gemini's free tier is 20 requests/day, which is what made 77% of
-        # ingested filings go unclassified. GitHub Actions sets no
+        # GitHub Actions sets no
         # INFERENCE_BACKEND, so this default is what production actually runs.
         inference_backend=os.environ.get("INFERENCE_BACKEND", "groq").lower(),
         gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),

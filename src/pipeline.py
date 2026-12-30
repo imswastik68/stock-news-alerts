@@ -18,6 +18,7 @@ from src.classification.classifier import (
     classification_failure_reason,
     classify,
     is_rate_limited,
+    no_model_available,
     reset_cycle_state,
 )
 from src.config import configure_logging, get_settings
@@ -250,6 +251,11 @@ def _process_article(session, confidence_provider, settings, raw: RawArticle) ->
     except Exception as exc:
         logger.error("pipeline: classify() crashed for %r: %s", raw.headline[:80], exc)
         result = None
+
+    if result is None and no_model_available():
+        # Nobody read it, so it is not a failed attempt: leave it for next cycle.
+        outcome["new"] = outcome["retried"] = False
+        return outcome
 
     if result is None:
         try:
